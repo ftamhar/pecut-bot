@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.24.5-bullseye AS builder
+FROM golang:1.25.5-bullseye AS builder
 
 # Install build dependencies for CGO
 RUN apt-get update && apt-get install -y \

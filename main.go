@@ -158,7 +158,7 @@ func resetStatus(ctx context.Context, username string, status int, meta Activity
 	sportType := meta.SportType
 
 	isRunning := true
-	if nowYear != tYear || nowWeek != tWeek || (sportType != "Run" && sportType != "TrailRun" && sportType != "Walk") {
+	if nowYear != tYear || nowWeek != tWeek || (sportType != "Run" && sportType != "TrailRun" && sportType != "Walk" && sportType != "Hike") {
 		meta.DistanceMeter = 0.0
 		meta.ElevationGain = 0.0
 		isRunning = false
@@ -601,6 +601,10 @@ func main() {
 					continue
 				}
 
+				if chatID != update.Message.Chat.ID {
+					continue
+				}
+
 				userID := update.Message.From.ID
 				text := update.Message.Text
 				if text == "/all" {
@@ -659,10 +663,6 @@ func main() {
 
 					poll := createTrailPooling(ctx, chatID, threadID, match[1])
 					bot.Send(poll)
-					continue
-				}
-
-				if chatID != update.Message.Chat.ID {
 					continue
 				}
 
