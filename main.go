@@ -38,18 +38,37 @@ var (
 	location *time.Location
 )
 
+// Environment variable names for each flag. A variable that is set takes
+// priority over the corresponding command-line flag.
+const (
+	envBotToken  = "TELEGRAM_TOKEN"
+	envChatID    = "TELEGRAM_CHAT_ID"
+	envThreadID  = "TELEGRAM_THREAD_ID"
+	envVerbose   = "VERBOSE"
+	envSkipCheck = "SKIP_FLAG_CHECK"
+)
+
 func init() {
-	// Define flags for token and chat ID
-	flag.StringVar(&botToken, "token", "", "Telegram bot token")
-	flag.Int64Var(&chatID, "id", 0, "Telegram chat ID")
-	flag.IntVar(&threadID, "thread", 0, "Telegram thread ID")
-	flag.BoolVar(&verbose, "v", false, "Enable verbose logging")
+	// Define flags for token and chat ID. Each flag also has an environment
+	// variable counterpart (see envOverrides) that wins when set.
+	flag.StringVar(&botToken, "token", "", "Telegram bot token (env: "+envBotToken+")")
+	flag.Int64Var(&chatID, "id", 0, "Telegram chat ID (env: "+envChatID+")")
+	flag.IntVar(&threadID, "thread", 0, "Telegram thread ID (env: "+envThreadID+")")
+	flag.BoolVar(&verbose, "v", false, "Enable verbose logging (env: "+envVerbose+")")
+}
+
+// parseConfig parses flags, applies environment overrides, validates required
+// settings, and prepares the timezone finder. It lives outside init() so that
+// `go test` (which injects its own -test.* flags) keeps working.
+func parseConfig() {
 	flag.Parse()
 
+	envOverrides()
+
 	// Check if running in test mode via an environment variable
-	if os.Getenv("SKIP_FLAG_CHECK") == "" {
+	if os.Getenv(envSkipCheck) == "" {
 		if botToken == "" || chatID == 0 || threadID == 0 {
-			log.Fatal("Bot token, chat ID, and thread ID must be provided as flags.")
+			log.Fatal("Bot token, chat ID, and thread ID must be provided via flags or environment variables.")
 		}
 	}
 
@@ -62,6 +81,37 @@ func init() {
 	location, err = time.LoadLocation("Asia/Jakarta")
 	if err != nil {
 		log.Fatal("Failed to load Jakarta timezone:", err)
+	}
+}
+
+// envOverrides lets every flag be set through an environment variable.
+// Environment variables take priority over command-line flags: an env var
+// that is set to a non-empty value replaces the flag value. Invalid values
+// abort startup instead of being silently ignored.
+func envOverrides() {
+	if v := os.Getenv(envBotToken); v != "" {
+		botToken = v
+	}
+	if v := os.Getenv(envChatID); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			log.Fatalf("Invalid %s: %q is not a valid integer", envChatID, v)
+		}
+		chatID = n
+	}
+	if v := os.Getenv(envThreadID); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			log.Fatalf("Invalid %s: %q is not a valid integer", envThreadID, v)
+		}
+		threadID = n
+	}
+	if v := os.Getenv(envVerbose); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			log.Fatalf("Invalid %s: %q is not a valid boolean (true/false/1/0)", envVerbose, v)
+		}
+		verbose = b
 	}
 }
 
@@ -557,6 +607,7 @@ var (
 )
 
 func main() {
+	parseConfig()
 	initDB()
 	defer db.Close()
 
