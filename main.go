@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -132,6 +134,12 @@ func initDB() {
 	if err != nil {
 		log.Println("Error adding activity_ids field:", err)
 	}
+
+	query = `ALTER TABLE users ADD COLUMN followed TEXT NOT NULL DEFAULT '';`
+	_, err = db.Exec(query)
+	if err != nil {
+		log.Println("Error adding follows field:", err)
+	}
 }
 
 var jakartaLocation *time.Location
@@ -158,7 +166,8 @@ func resetStatus(ctx context.Context, username string, status int, meta Activity
 	sportType := meta.SportType
 
 	isRunning := true
-	if nowYear != tYear || nowWeek != tWeek || (sportType != "Run" && sportType != "TrailRun" && sportType != "Walk" && sportType != "Hike") {
+	sportType = strings.ToLower(sportType)
+	if nowYear != tYear || nowWeek != tWeek || (sportType != "run" && sportType != "trailrun" && sportType != "walk" && sportType != "hike") {
 		meta.DistanceMeter = 0.0
 		meta.ElevationGain = 0.0
 		isRunning = false
@@ -294,7 +303,7 @@ func startDailyIncrementJob(ctx context.Context, bot *tgbotapi.BotAPI) *cron.Cro
 
 	// 00:05 AM every monday job to reset distance
 	_, err = c.AddFunc("5 0 * * 1", func() {
-		msgText, err := getDistance(ctx, true)
+		msgText, err := getDistance(ctx, true, false)
 		if err != nil {
 			msg := tgbotapi.NewMessage(chatID, "Error retrieving distance.")
 			msg.MessageThreadId = threadID
@@ -540,10 +549,12 @@ func getAllUsers(ctx context.Context) ([]string, error) {
 	return users, nil
 }
 
-const timeFormat = "02 Jan 2006 15:04:05 MST"
+const timeFormat = "02 Jan 2006 03:04PM MST"
 
-var previewIgURL = "kkinstagram.com"
-var previewIgUrlMtx sync.RWMutex
+var (
+	previewIgURL    = "kkinstagram.com"
+	previewIgUrlMtx sync.RWMutex
+)
 
 func main() {
 	initDB()
@@ -710,7 +721,7 @@ func main() {
 					if meta != nil {
 						err := resetStatus(ctx, username, meta.Status, *meta)
 						if err != nil {
-							msg := tgbotapi.NewMessage(chatID, "Error resetting status.")
+							msg := tgbotapi.NewMessage(chatID, "Error resetting status. Error: "+err.Error())
 							msg.MessageThreadId = update.Message.MessageThreadId
 							bot.Send(msg)
 							continue
@@ -720,25 +731,59 @@ func main() {
 
 Tetap semangat berolahraga! 💪
 
-Aktivitas: %s
-Tanggal: %s
-Jarak: %.02fkm
-Pace: %s/km
-Waktu: %s
-Ketinggian: %.02fm`
+%s %s
+📅 %s
+📏 %.02f km
+⏱️ %s /km
+⌛ %s
+⛰ %.02f m
 
-						msg := tgbotapi.NewMessage(chatID,
-							fmt.Sprintf(
-								payload,
+❤️ %s (avg)
+🔥 %s kcal
+
+👟 %s
+⌚ %s`
+						m := fmt.Sprintf(
+							payload,
+							username,
+							SportTypeIcon(meta.SportType),
+							meta.ActivityName,
+							time.Unix(int64(meta.Status), 0).In(location).Format(timeFormat),
+							meta.DistanceMeter/1000,
+							meta.Pace,
+							meta.ElapsedTime,
+							meta.ElevationGain,
+							meta.AvgHR,
+							meta.Calories,
+							meta.Gear,
+							meta.Device,
+						)
+
+						if meta.SportType != "run" && meta.SportType != "trailrun" && meta.SportType != "walk" && meta.SportType != "hike" { // its for workout
+							payload := `Selamat @%s! Status kamu sudah direset.
+
+Tetap semangat berolahraga! 💪
+
+%s %s
+📅 %s
+⌛ %s
+
+❤️ %s (avg)
+💓 %s (max)
+🔥 %s kcal`
+							m = fmt.Sprintf(payload,
 								username,
+								SportTypeIcon(meta.SportType),
 								meta.ActivityName,
 								time.Unix(int64(meta.Status), 0).In(location).Format(timeFormat),
-								meta.DistanceMeter/1000,
-								meta.Pace,
-								meta.Time,
-								meta.ElevationGain,
-							),
-						)
+								meta.ElapsedTime,
+								meta.AvgHR,
+								meta.MaxHR,
+								meta.Calories,
+							)
+						}
+
+						msg := tgbotapi.NewMessage(chatID, m)
 
 						msg.MessageThreadId = update.Message.MessageThreadId
 						_, err = bot.Send(msg)
@@ -901,7 +946,7 @@ Ketinggian: %.02fm`
 				}
 
 				if text == "/distances" {
-					msgText, err := getDistance(ctx, false)
+					msgText, err := getDistance(ctx, false, false)
 					if err != nil {
 						msg := tgbotapi.NewMessage(chatID, "Error retrieving distance.")
 						msg.MessageThreadId = update.Message.MessageThreadId
@@ -910,6 +955,84 @@ Ketinggian: %.02fm`
 					}
 
 					msg := tgbotapi.NewMessage(chatID, msgText)
+					msg.MessageThreadId = update.Message.MessageThreadId
+					bot.Send(msg)
+					continue
+				}
+
+				if text == "/elevations" {
+					msgText, err := getDistance(ctx, false, true)
+					if err != nil {
+						msg := tgbotapi.NewMessage(chatID, "Error retrieving distance.")
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+
+					msg := tgbotapi.NewMessage(chatID, msgText)
+					msg.MessageThreadId = update.Message.MessageThreadId
+					bot.Send(msg)
+					continue
+				}
+
+				if strings.HasPrefix(text, "/follow @") {
+					if !isAdmin(bot, chatID, userID) {
+						msg := tgbotapi.NewMessage(chatID, "You must be an admin to use this command.")
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+					username := strings.TrimPrefix(text, "/follow @")
+					err := follow(ctx, username)
+					if err != nil {
+						msg := tgbotapi.NewMessage(chatID, "Error following user. Error: "+err.Error())
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+					msg := tgbotapi.NewMessage(chatID, fmt.Sprintf("✅ User @%s telah diikuti", username))
+					msg.MessageThreadId = update.Message.MessageThreadId
+					bot.Send(msg)
+					continue
+				}
+
+				if strings.HasPrefix(text, "/antek-aseng ") {
+					if !isAdmin(bot, chatID, userID) {
+						msg := tgbotapi.NewMessage(chatID, "You must be an admin to use this command.")
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+					newCsrfToken := strings.TrimPrefix(text, "/antek-aseng ")
+					err := setCsrfToken(newCsrfToken)
+					if err != nil {
+						msg := tgbotapi.NewMessage(chatID, "Error antek-aseng user.")
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+					msg := tgbotapi.NewMessage(chatID, "✅ Data sudah diupdate bos!")
+					msg.MessageThreadId = update.Message.MessageThreadId
+					bot.Send(msg)
+					continue
+				}
+
+				if strings.HasPrefix(text, "/sess ") {
+					if !isAdmin(bot, chatID, userID) {
+						msg := tgbotapi.NewMessage(chatID, "You must be an admin to use this command.")
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+					newSession := strings.TrimPrefix(text, "/sess ")
+					err := setSession(newSession)
+					if err != nil {
+						msg := tgbotapi.NewMessage(chatID, "Error antek-aseng user.")
+						msg.MessageThreadId = update.Message.MessageThreadId
+						bot.Send(msg)
+						continue
+					}
+					msg := tgbotapi.NewMessage(chatID, "✅ Data sudah diupdate bos!")
 					msg.MessageThreadId = update.Message.MessageThreadId
 					bot.Send(msg)
 					continue
@@ -1007,7 +1130,7 @@ _Catatan: Gunakan perintah hanya di thread yang ditentukan._`
 						username := update.Message.From.UserName
 						err := resetStatus(ctx, username, meta.Status, *meta)
 						if err != nil {
-							msg := tgbotapi.NewMessage(chatID, "Error resetting status.")
+							msg := tgbotapi.NewMessage(chatID, "Error resetting status. Error: "+err.Error())
 							msg.MessageThreadId = update.Message.MessageThreadId
 							bot.Send(msg)
 							continue
@@ -1017,25 +1140,59 @@ _Catatan: Gunakan perintah hanya di thread yang ditentukan._`
 
 Tetap semangat berolahraga! 💪
 
-Aktivitas: %s
-Tanggal: %s
-Jarak: %.02fkm
-Pace: %s/km
-Waktu: %s
-Ketinggian: %.02fm`
+%s %s
+📅 %s
+📏 %.02f km
+⏱️ %s /km
+⌛ %s
+⛰ %.02f m
 
-						msg := tgbotapi.NewMessage(chatID,
-							fmt.Sprintf(
-								payload,
+❤️ %s (avg)
+🔥 %s kcal
+
+👟 %s
+⌚ %s`
+						m := fmt.Sprintf(
+							payload,
+							username,
+							SportTypeIcon(meta.SportType),
+							meta.ActivityName,
+							time.Unix(int64(meta.Status), 0).In(location).Format(timeFormat),
+							meta.DistanceMeter/1000,
+							meta.Pace,
+							meta.ElapsedTime,
+							meta.ElevationGain,
+							meta.AvgHR,
+							meta.Calories,
+							meta.Gear,
+							meta.Device,
+						)
+
+						if meta.SportType != "run" && meta.SportType != "trailrun" && meta.SportType != "walk" && meta.SportType != "hike" { // its for workout
+							payload := `Selamat @%s! Status kamu sudah direset.
+
+Tetap semangat berolahraga! 💪
+
+%s %s
+📅 %s
+⌛ %s
+
+❤️ %s (avg)
+💓 %s (max)
+🔥 %s kcal`
+							m = fmt.Sprintf(payload,
 								username,
+								SportTypeIcon(meta.SportType),
 								meta.ActivityName,
 								time.Unix(int64(meta.Status), 0).In(location).Format(timeFormat),
-								meta.DistanceMeter/1000,
-								meta.Pace,
-								meta.Time,
-								meta.ElevationGain,
-							),
-						)
+								meta.ElapsedTime,
+								meta.AvgHR,
+								meta.MaxHR,
+								meta.Calories,
+							)
+						}
+
+						msg := tgbotapi.NewMessage(chatID, m)
 						msg.MessageThreadId = update.Message.MessageThreadId
 						_, err = bot.Send(msg)
 						if err != nil {
@@ -1129,74 +1286,317 @@ func validateActivity(ctx context.Context, activityURL string, username string) 
 	return crawlling(activityURL, stravaName.String, stravaID.String)
 }
 
-func crawlling(activityURL, stravaName string, stravaID string) (meta *Activity, err error) {
+var (
+	regexPageView     *regexp.Regexp
+	regexToJson       *regexp.Regexp
+	regexPageProps    *regexp.Regexp
+	regexStaticMapUrl *regexp.Regexp
+	regexAthlete      *regexp.Regexp
+)
+
+func crawlling(activityURL, stravaName string, stravaID string) (meta *Activity, extErr error) {
+	type pageViewActivity struct {
+		Distance          float64 `json:"distance"`
+		ElevGain          float64 `json:"elev_gain"`
+		MovingTime        int     `json:"moving_time"`
+		Calories          float64 `json:"calories"`
+		Trainer           bool    `json:"trainer"`
+		WorkoutType       int     `json:"workout_type"`
+		UseTimerTime      bool    `json:"use_timer_time"`
+		AvgSpeed          float64 `json:"avg_speed"`
+		AvgHr             float64 `json:"avg_hr"`
+		AvgTemp           int     `json:"avg_temp"`
+		AvgCadence        float64 `json:"avg_cadence"`
+		SpeedUnit         string  `json:"speedUnit"`
+		BeesAdpMfeURL     string  `json:"beesAdpMfeUrl"`
+		ActivityAthleteID int     `json:"activityAthleteId"`
+	}
+
+	sync.OnceFunc(func() {
+		regexPageView = regexp.MustCompile(`pageView\.activity\(\)\.set\((\{[\s\S]*?\})\)`)
+		regexPageProps = regexp.MustCompile(`var\s+pageProps\s*=\s*(\{.*?\});`)
+		regexStaticMapUrl = regexp.MustCompile(`\.staticMapUrl\('([^']+)'\)`)
+		regexAthlete = regexp.MustCompile(`new\s+Strava\.Models\.Athlete\((\{[\s\S]*?\})\)`)
+
+		regexToJson = regexp.MustCompile(`([{,]\s*)([a-zA-Z0-9_]+)\s*:`)
+	})()
+
+	// if strings.Contains(activityURL, "strava.app.link") {
+	// 	return nil, fmt.Errorf("strava.app.link is not supported, please use www.strava.com instead")
+	// }
+
 	c2 := colly.NewCollector(
 		colly.AllowedDomains("www.strava.com"),
 	)
 
+	c2.OnRequest(func(r *colly.Request) {
+		// You can set any header here
+		r.Headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36")
+		r.Headers.Set("upgrade-insecure-requests", "1") // Add another custom header
+		r.Headers.Set("Cookie", "_strava4_session="+sessToken+";")
+	})
+
 	// triggered when the scraper encounters an error
 	c2.OnError(func(_ *colly.Response, err error) {
+		extErr = err
 		fmt.Println("Something went wrong: ", err)
 	})
 
-	c2.OnHTML("#__NEXT_DATA__", func(e *colly.HTMLElement) {
-		var data ResponseJson
-		err = json.Unmarshal([]byte(e.Text), &data)
+	meta = new(Activity)
+
+	type PageProps struct {
+		ActivityID        int    `json:"activity_id"`
+		ActivityType      string `json:"activity_type"`
+		ActivityAthleteID int    `json:"activity_athlete_id"`
+		SegmentsShowing   bool   `json:"segments_showing"`
+	}
+
+	var isValidUser bool
+
+	// extract athlete ID and name
+	c2.OnHTML("script", func(e *colly.HTMLElement) {
+		match := regexPageProps.FindStringSubmatch(e.Text)
+		if len(match) < 2 {
+			return
+		}
+
+		jsonStr := match[1]
+
+		var props PageProps
+		err := json.Unmarshal([]byte(jsonStr), &props)
 		if err != nil {
-			fmt.Println(err)
+			fmt.Println("json error:", err)
 			return
 		}
 
-		if stravaID == "" && stravaName != fmt.Sprintf("%s %s", data.Props.PageProps.Activity.Athlete.FirstName, data.Props.PageProps.Activity.Athlete.LastName) {
-			err = fmt.Errorf("strava name not match")
+		if strconv.Itoa(props.ActivityAthleteID) != stravaID {
+			extErr = fmt.Errorf("activity athlete id not found")
 			return
 		}
 
-		if stravaID != "" && stravaID != data.Props.PageProps.Activity.Athlete.ID {
-			err = fmt.Errorf("strava id not match")
+		isValidUser = true
+
+		if stravaID != strconv.Itoa(props.ActivityAthleteID) {
+			meta.ActivityID = strconv.Itoa(props.ActivityID)
 			return
 		}
 
-		paceMinute, paceSecond := GetPacePerKm(data.Props.PageProps.Activity.Scalars.MovingTime, data.Props.PageProps.Activity.Scalars.Distance/1000)
+		meta.ActivityID = strconv.Itoa(props.ActivityID)
+		meta.SportType = strings.ToLower(props.ActivityType)
+	})
 
-		hours, minutes, seconds := ExtractTime(data.Props.PageProps.Activity.Scalars.MovingTime)
-
-		imgLocation := "-"
-
-		if len(data.Props.PageProps.Activity.MapImages) > 0 &&
-			len(data.Props.PageProps.Activity.Streams.Location) > 0 {
-			imgLocation = data.Props.PageProps.Activity.MapImages[0].URL
+	// only on RUN
+	c2.OnHTML("script", func(e *colly.HTMLElement) {
+		match := regexPageView.FindStringSubmatch(e.Text)
+		if len(match) < 2 {
+			return
 		}
 
-		timeZone := "+08:00"
+		jsObj := match[1]
 
-		if len(data.Props.PageProps.Activity.Streams.Location) > 0 {
-			timeZone = getUTCOffset(f.GetTimezoneName(data.Props.PageProps.Activity.Streams.Location[0].Lng, data.Props.PageProps.Activity.Streams.Location[0].Lat))
-		}
+		// convert JS object to JSON
+		jsObj = strings.ReplaceAll(jsObj, "\n", "")
+		jsObj = regexToJson.ReplaceAllString(jsObj, `$1"$2":`)
 
-		t, err := time.Parse(time.RFC3339, data.Props.PageProps.Activity.StartLocal+timeZone)
+		var data pageViewActivity
+		err := json.Unmarshal([]byte(jsObj), &data)
 		if err != nil {
-			fmt.Println(err)
+			fmt.Println("2. json error:", err)
 			return
 		}
 
-		meta = &Activity{
-			ActivityID:    data.Props.PageProps.Activity.ID,
-			ActivityName:  data.Props.PageProps.Activity.Name,
-			ActivityDate:  data.Props.PageProps.Activity.StartLocal,
-			DistanceMeter: data.Props.PageProps.Activity.Scalars.Distance,
-			Time:          fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds),
-			ElevationGain: data.Props.PageProps.Activity.Scalars.ElevationGain,
-			Pace:          fmt.Sprintf("%02d:%02d", paceMinute, paceSecond),
-			ImageUrl:      imgLocation,
-			Status:        int(t.Unix()) + data.Props.PageProps.Activity.Scalars.MovingTime,
-			TimeZone:      timeZone,
-			SportType:     data.Props.PageProps.Activity.ActivityKind.SportType,
+		if strconv.Itoa(data.ActivityAthleteID) != stravaID && !isValidUser {
+			return
 		}
+
+		if meta.SportType == "" {
+			meta.SportType = "run"
+		}
+		meta.DistanceMeter = data.Distance
+		if meta.ElevationGain == 0 {
+			meta.ElevationGain = data.ElevGain
+		}
+		meta.AvgHR = fmt.Sprintf("%.2f", data.AvgHr)
+	})
+
+	type Stats struct {
+		AvgHR       string
+		MaxHR       string
+		Calories    string
+		Temperature string
+		ElapsedTime string
+	}
+	// Only on Workout
+	c2.OnHTML("table.unstyled tr", func(e *colly.HTMLElement) {
+		label := strings.TrimSpace(e.ChildText("th"))
+
+		switch label {
+		case "Heart Rate":
+			meta.AvgHR = strings.TrimSpace(e.ChildText("td:nth-child(2)"))
+			meta.MaxHR = strings.TrimSpace(e.ChildText("td:nth-child(3)"))
+		case "Calories":
+			meta.Calories = strings.TrimSpace(e.ChildText("td"))
+		case "Temperature":
+			meta.Temperature = strings.TrimSpace(e.ChildText("td"))
+		case "Elapsed Time":
+			meta.ElapsedTime = strings.TrimSpace(e.ChildText("td"))
+			meta.ElapsedTime = fixMetaElapsedTime(meta.ElapsedTime)
+		}
+
+		if meta.SportType == "" {
+			meta.SportType = "workout"
+		}
+	})
+
+	type Athlete struct {
+		ID                     int    `json:"id"`
+		LoggedIn               bool   `json:"logged_in"`
+		DisplayName            string `json:"display_name"`
+		FirstName              string `json:"first_name"`
+		LastName               string `json:"last_name"`
+		Premium                bool   `json:"premium"`
+		HasPowerAnalysisAccess bool   `json:"has_power_analysis_access"`
+		PhotoLarge             string `json:"photo_large"`
+		Photo                  string `json:"photo"`
+		Badge                  string `json:"badge"`
+		MeasurementPreference  string `json:"measurement_preference"`
+		WeightMeasurementUnit  string `json:"weight_measurement_unit"`
+		Type                   int    `json:"type"`
+		MemberType             string `json:"member_type"`
+		DisplayLocation        string `json:"display_location"`
+		Gender                 string `json:"gender"`
+		Geo                    struct {
+			City    string    `json:"city"`
+			State   string    `json:"state"`
+			Country string    `json:"country"`
+			LatLng  []float64 `json:"lat_lng"`
+		} `json:"geo"`
+		HasLeaderboardsAccess     bool `json:"has_leaderboards_access"`
+		HasPaceZoneAnalysisAccess bool `json:"has_pace_zone_analysis_access"`
+		IsSegmentsRestricted      bool `json:"is_segments_restricted"`
+		IsTrialEligible           bool `json:"is_trial_eligible"`
+	}
+
+	c2.OnHTML("script", func(e *colly.HTMLElement) {
+		script := e.Text
+
+		// Extract static map URL
+		if m := regexStaticMapUrl.FindStringSubmatch(script); len(m) > 1 {
+			meta.ImageUrl = m[1]
+		}
+
+		// Extract athlete JSON
+		if m := regexAthlete.FindStringSubmatch(script); len(m) > 1 {
+
+			jsonStr := m[1]
+
+			var athlete Athlete
+			err := json.Unmarshal([]byte(jsonStr), &athlete)
+			if err != nil {
+				fmt.Println("JSON error:", err)
+				return
+			}
+
+			meta.TimeZone = getUTCOffset(f.GetTimezoneName(athlete.Geo.LatLng[1], athlete.Geo.LatLng[0]))
+		}
+	})
+
+	c2.OnHTML("div.details-container", func(e *colly.HTMLElement) {
+		activityTime := strings.TrimSpace(e.ChildText("time"))
+		activityName := strings.TrimSpace(e.ChildText("h1.activity-name"))
+
+		meta.ActivityName = activityName
+		meta.ActivityDate = activityTime
+
+		fmt.Printf("meta.TimeZone: %v\n", meta.TimeZone)
+
+		layout := "3:04 PM on Monday, January 2, 2006 Z07:00"
+
+		t, err := time.Parse(layout, activityTime+" "+meta.TimeZone)
+		if err != nil {
+			extErr = err
+			return
+		}
+
+		meta.Status = int(t.Unix())
+	})
+
+	type ActivityStats struct {
+		Distance    string
+		ElapsedTime string
+		Elevation   string
+		FeelsLike   string
+		Device      string
+		Gear        string
+	}
+
+	c2.OnHTML("div.activity-stats", func(e *colly.HTMLElement) {
+		var stats ActivityStats
+
+		// Distance
+		stats.Distance = strings.TrimSpace(
+			e.ChildText("ul.inline-stats li:nth-child(1) strong"),
+		)
+
+		// Elevation
+		e.ForEach("div.more-stats .row", func(_ int, row *colly.HTMLElement) {
+			row.ForEach(".spans5", func(i int, labelEl *colly.HTMLElement) {
+				label := strings.TrimSpace(labelEl.Text)
+
+				value := strings.TrimSpace(
+					row.DOM.Find(".spans3").Eq(i).Text(),
+				)
+
+				switch label {
+				case "Elevation":
+					v := strings.Fields(value)[0]
+					elevationGain, _ := strconv.ParseFloat(v, 64)
+					if elevationGain > 0 {
+						meta.ElevationGain = elevationGain
+					}
+				case "Calories":
+					meta.Calories = value
+				case "Elapsed Time":
+					meta.ElapsedTime = value
+				}
+			})
+		})
+
+		// Feels like temperature
+		e.ForEach(".weather-stat", func(_ int, w *colly.HTMLElement) {
+			label := strings.TrimSpace(w.ChildText(".weather-label"))
+
+			if label == "Feels like" {
+				meta.FeelsLike = strings.TrimSpace(w.ChildText(".weather-value"))
+			}
+		})
+
+		// Device
+		meta.Device = strings.TrimSpace(
+			e.ChildText(".device-section .device"),
+		)
+
+		// Gear
+		meta.Gear = strings.TrimSpace(
+			e.ChildText(".gear-name"),
+		)
 	})
 
 	if strings.Contains(activityURL, "www.strava.com") {
 		c2.Visit(activityURL)
+
+		meta.ElapsedTime = fixMetaElapsedTime(meta.ElapsedTime)
+		elapsedTimes := strings.Split(meta.ElapsedTime, ":")
+		timeZero := 0
+		hourSecond, _ := strconv.Atoi(elapsedTimes[0])
+		minuteSecond, _ := strconv.Atoi(elapsedTimes[1])
+		secondSecond, _ := strconv.Atoi(elapsedTimes[2])
+		timeZero = hourSecond*3600 + minuteSecond*60 + secondSecond
+
+		paceMinute, paceSecond := GetPacePerKm(timeZero, meta.DistanceMeter/1000)
+		meta.Pace = fmt.Sprintf("%02d:%02d", paceMinute, paceSecond)
+
+		meta.Status += timeZero
 		return
 	}
 
@@ -1218,6 +1618,18 @@ func crawlling(activityURL, stravaName string, stravaID string) (meta *Activity,
 	// open the target URL
 	c.Visit(activityURL)
 
+	meta.ElapsedTime = fixMetaElapsedTime(meta.ElapsedTime)
+	elapsedTimes := strings.Split(meta.ElapsedTime, ":")
+	timeZero := 0
+	hourSecond, _ := strconv.Atoi(elapsedTimes[0])
+	minuteSecond, _ := strconv.Atoi(elapsedTimes[1])
+	secondSecond, _ := strconv.Atoi(elapsedTimes[2])
+	timeZero = hourSecond*3600 + minuteSecond*60 + secondSecond
+
+	paceMinute, paceSecond := GetPacePerKm(timeZero, meta.DistanceMeter/1000)
+	meta.Pace = fmt.Sprintf("%02d:%02d", paceMinute, paceSecond)
+
+	meta.Status += timeZero
 	return
 }
 
@@ -1354,8 +1766,13 @@ func ConvertToVXTwitterURL(twitterURL string) (url string) {
 	return
 }
 
-func getDistance(ctx context.Context, isFInal bool) (msg string, err error) {
-	rows, err := db.QueryContext(ctx, "SELECT username, distance, elevation_gain FROM users WHERE deleted_at IS NULL and distance > 0 ORDER BY distance DESC")
+func getDistance(ctx context.Context, isFInal bool, isElevation bool) (msg string, err error) {
+	q := "SELECT username, distance, elevation_gain FROM users WHERE deleted_at IS NULL and distance > 0 ORDER BY distance DESC"
+	if isElevation {
+		q = "SELECT username, distance, elevation_gain FROM users WHERE deleted_at IS NULL and elevation_gain > 0 ORDER BY elevation_gain DESC"
+	}
+
+	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return
 	}
@@ -1365,6 +1782,9 @@ func getDistance(ctx context.Context, isFInal bool) (msg string, err error) {
 	var count int
 
 	msg = "🏃 SIAPA YANG PALING JAUH MINGGU INI? INI DIA RANKINGNYA! 🏃\n"
+	if isElevation {
+		msg = "🏃 SIAPA YANG PALING `ELEVATION JUNKIES` MINGGU INI? INI DIA RANKINGNYA! 🏃\n"
+	}
 	if isFInal {
 		msg = "🏁 FINAL DISTANCE - HASIL AKHIR MINGGU INI 🏁\n"
 	}
@@ -1421,6 +1841,37 @@ func isExistInSliceOfStrings(slice []string, str string) bool {
 	return false
 }
 
+// SportTypeIcon returns an emoji icon for a Strava sport type.
+// Sport types are from https://support.strava.com/hc/en-us/articles/216919407-Supported-Sport-Types-on-Strava
+func SportTypeIcon(sportType string) string {
+	key := strings.ToLower(strings.ReplaceAll(sportType, " ", ""))
+	icons := map[string]string{
+		// Foot sports
+		"run": "🏃", "hike": "🥾", "trailrun": "🏃", "wheelchair": "♿", "walk": "🚶",
+		// Cycle sports
+		"ride": "🚴", "ebikeride": "🛵", "mountainbikeride": "🚵", "emountainbikeride": "🚵",
+		"gravelride": "🚴", "velomobile": "🚴", "handcycle": "🦽",
+		// Water sports
+		"canoe": "🛶", "standuppaddling": "🏄", "kayak": "🛶", "surf": "🏄",
+		"kitesurf": "🪁", "swim": "🏊", "rowing": "🚣", "windsurf": "🏄", "sailing": "⛵",
+		// Winter sports
+		"iceskate": "⛸️", "nordicski": "🎿", "alpineski": "⛷️", "snowboard": "🏂",
+		"backcountryski": "🎿", "snowshoe": "🥾",
+		// Other sports
+		"golf": "⛳", "badminton": "🏸", "elliptical": "🏃", "eliptical": "🏃", // Strava typo
+		"basketball": "🏀", "inlineskate": "🛼", "skateboard": "🛹", "tennis": "🎾",
+		"stairstepper": "🪜", "padel": "🎾", "rockclimb": "🧗", "football": "⚽",
+		"pickleball": "🎾", "weighttraining": "🏋️", "volleyball": "🏐", "rollerski": "🎿",
+		"crossfit": "🏋️", "yoga": "🧘", "dance": "💃", "tabletennis": "🏓",
+		"pilates": "🧘", "racquetball": "🎾", "hiit": "💪", "cricket": "🏏",
+		"squash": "🎾", "workout": "💪",
+	}
+	if icon, ok := icons[key]; ok {
+		return icon
+	}
+	return "🏃" // default
+}
+
 func createTrailPooling(ctx context.Context, chatID int64, threadID int, tanggal string) tgbotapi.SendPollConfig {
 	poll := tgbotapi.NewPoll(chatID,
 		fmt.Sprintf("Trail:\n%s\n\nSilahkan pilih trail yang akan kita lakukan minggu ini", tanggal),
@@ -1430,4 +1881,104 @@ func createTrailPooling(ctx context.Context, chatID int64, threadID int, tanggal
 	poll.MessageThreadId = threadID
 
 	return poll
+}
+
+// fix elapsed time to 00:00:00 format
+func fixMetaElapsedTime(elapsedTime string) string {
+	switch len(elapsedTime) {
+	case 1:
+		elapsedTime = "00:00:0" + elapsedTime
+	case 2:
+		elapsedTime = "00:00:" + elapsedTime
+	case 4:
+		elapsedTime = "00:0" + elapsedTime
+	case 5:
+		elapsedTime = "00:" + elapsedTime
+	case 7:
+		elapsedTime = "0" + elapsedTime
+	case 0:
+		elapsedTime = "00:00:00"
+	}
+	return elapsedTime
+}
+
+func follow(ctx context.Context, username string) error {
+	q := "SELECT strava_id_text FROM users WHERE username = ? AND deleted_at IS NULL"
+	var stravaID string
+	err := db.QueryRowContext(ctx, q, strings.ToLower(username)).Scan(&stravaID)
+	if err != nil {
+		return err
+	}
+	if stravaID == "" {
+		return fmt.Errorf("strava id not found")
+	}
+
+	url := "https://www.strava.com/athletes/2048341307/follows"
+
+	payload := []byte(`{
+		"stm_source": "stm-source-follow-athletes-show",
+		"follow": {
+			"following_id": ` + stravaID + `,
+			"follower_id": 2048341307
+		}
+	}`)
+
+	req, err := http.NewRequest("POST", url, bytes.NewBuffer(payload))
+	if err != nil {
+		return err
+	}
+
+	// headers
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36")
+	req.Header.Set("X-CSRF-Token", csrfToken)
+
+	// cookie
+	req.AddCookie(&http.Cookie{
+		Name:  "_strava4_session",
+		Value: sessToken,
+	})
+
+	client := &http.Client{}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	_, err = io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("failed to follow user: %s", resp.Status)
+	}
+
+	return nil
+}
+
+var (
+	csrfToken    = "99YLTNgbbwuG41ngRz2D31ejf8Wd5jNzmjZqExNmNjYEHC_OdCWAPthal5tEQyZbX1G_M0sQbfWGr_YmH5oamA"
+	csrfTokenMtx sync.RWMutex
+)
+
+func setCsrfToken(newCsrfToken string) error {
+	csrfTokenMtx.Lock()
+	csrfToken = newCsrfToken
+	csrfTokenMtx.Unlock()
+	return nil
+}
+
+var (
+	sessToken    = "on5a3epvqn6apch46pbnjs8dgbb2c1b1"
+	sessTokenMtx sync.RWMutex
+)
+
+func setSession(newSession string) error {
+	sessTokenMtx.Lock()
+	sessToken = newSession
+	sessTokenMtx.Unlock()
+	return nil
 }
