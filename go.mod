@@ -1,6 +1,6 @@
 module telebotPPK
 
-go 1.25
+go 1.24.6
 
 require (
 	github.com/egovorukhin/telebot-api v0.0.21
