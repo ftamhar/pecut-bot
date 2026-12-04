@@ -13,6 +13,20 @@ type Activity struct {
 	Status    int
 	TimeZone  string
 	SportType string
+
+	// new
+	AvgHR       string
+	MaxHR       string
+	Calories    string
+	Temperature string
+	ElapsedTime string
+	Gender      string
+	DisplayName string
+	FirstName   string
+	LastName    string
+	Gear        string
+	Device      string
+	FeelsLike   string
 }
 
 type ResponseJson struct {
