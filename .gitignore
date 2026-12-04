@@ -5,4 +5,5 @@ Makefile
 hosts.ini
 deploy-ppk.yml
 x.txt
-sample.htmltelebotPPK
+sample.html
+telebotPPK
