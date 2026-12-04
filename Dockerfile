@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.24.6-bullseye AS builder
+FROM golang:1.27.4-bookworm AS builder
 
 # Install build dependencies for CGO
 RUN apt-get update && apt-get install -y \
@@ -23,7 +23,7 @@ COPY . .
 RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -o app .
 
 # Runtime stage
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
 
 # Install runtime dependencies for SQLite
 RUN apt-get update && apt-get install -y \
